@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
 # Column layout (NetSurfP-2.0 README), data shape: N x L_max x 68
 AA_COLS, HMM_COLS, Q8_COLS = slice(0, 20), slice(20, 50), slice(57, 65)
@@ -102,3 +102,49 @@ def class_weights(proteins, power=0.5):
     freq = np.bincount(y[y != IGNORE_INDEX], minlength=8) / (y != IGNORE_INDEX).sum()
     w = freq ** -power
     return torch.tensor(w / w.mean(), dtype=torch.float32)
+
+
+class LengthBucketBatchSampler(torch.utils.data.Sampler):
+    """Groups proteins of similar length into the same batch to minimize padding.
+
+    Training (shuffle=True): indices are shuffled, split into large chunks, each chunk is
+    sorted by length and cut into batches, then batch order is shuffled again.
+    Evaluation (shuffle=False): all proteins sorted by length (no randomness needed).
+    Less padding = less compute for every model and much less memory for attention.
+    """
+
+    def __init__(self, lengths, batch_size, shuffle=True, chunk_batches=50, seed=42):
+        self.lengths = np.asarray(lengths)
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.chunk = batch_size * chunk_batches
+        self.rng = np.random.default_rng(seed)
+
+    def _batches(self):
+        if not self.shuffle:
+            order = np.argsort(self.lengths, kind="stable")
+            return [order[i:i + self.batch_size] for i in range(0, len(order), self.batch_size)]
+        idx = self.rng.permutation(len(self.lengths))
+        batches = []
+        for s in range(0, len(idx), self.chunk):
+            chunk = idx[s:s + self.chunk]
+            chunk = chunk[np.argsort(self.lengths[chunk], kind="stable")]
+            batches += [chunk[i:i + self.batch_size] for i in range(0, len(chunk), self.batch_size)]
+        self.rng.shuffle(batches)
+        return batches
+
+    def __iter__(self):
+        for b in self._batches():
+            yield b.tolist()
+
+    def __len__(self):
+        return (len(self.lengths) + self.batch_size - 1) // self.batch_size
+
+
+def make_loader(dataset, batch_size, shuffle=False):
+    """DataLoader with length bucketing (crop length counts for training datasets)."""
+    lengths = [len(p["y"]) for p in dataset.proteins]
+    if dataset.max_len:
+        lengths = [min(L, dataset.max_len) for L in lengths]
+    sampler = LengthBucketBatchSampler(lengths, batch_size, shuffle=shuffle)
+    return DataLoader(dataset, batch_sampler=sampler, collate_fn=collate)

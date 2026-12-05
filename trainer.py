@@ -19,6 +19,16 @@ def get_device():
     return torch.device("cpu")
 
 
+def free_memory(device):
+    """Release cached GPU memory between models (important on MPS with shared memory)."""
+    import gc
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
+
+
 def set_seed(seed=42):
     random.seed(seed)
     np.random.seed(seed)
@@ -94,42 +104,46 @@ def train_one_epoch(model, loader, optimizer, scheduler, criterion, device, clip
     return total / n
 
 
-def fit(model, train_loader, val_loader, device, *, epochs=30, lr=1e-3, weight_decay=1e-2,
-        class_weights=None, patience=5, ckpt_path=None, verbose=True):
-    """Train with AdamW + OneCycle LR, early stopping on validation Q8. Returns history."""
+def fit(model, train_loader, val_loader, device, *, epochs=20, lr=1e-3, weight_decay=1e-2,
+        warmup_frac=0.1, class_weights=None, ckpt_path=None, verbose=True):
+    """Train for a fixed number of epochs with AdamW + linear warmup and cosine LR decay.
+
+    No early stopping: the cosine schedule needs to finish to reach its best point.
+    The epoch with the best validation Q8 is kept (saved to ckpt_path and restored at the end).
+    """
     model.to(device)
     w = class_weights.to(device) if class_weights is not None else None
     criterion = nn.CrossEntropyLoss(weight=w, ignore_index=IGNORE_INDEX)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    # OneCycleLR = linear-ish warmup to max lr, then cosine decay to ~0 at the last step
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=lr, total_steps=epochs * len(train_loader), pct_start=0.1)
+        optimizer, max_lr=lr, total_steps=epochs * len(train_loader),
+        pct_start=warmup_frac, anneal_strategy="cos")
 
-    history, best, bad_epochs = [], -1.0, 0
+    history, best, best_epoch, best_state = [], -1.0, 0, None
     start = time.time()
     for epoch in range(1, epochs + 1):
         t0 = time.time()
         train_loss = train_one_epoch(model, train_loader, optimizer, scheduler, criterion, device)
         val = evaluate(model, val_loader, device, criterion)
-        history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val["loss"],
-                        "val_q8": val["q8"], "val_q3": val["q3"]})
+        history.append({"epoch": epoch, "lr": scheduler.get_last_lr()[0], "train_loss": train_loss,
+                        "val_loss": val["loss"], "val_q8": val["q8"], "val_q3": val["q3"]})
         improved = val["q8"] > best
         if improved:
-            best, bad_epochs = val["q8"], 0
+            best, best_epoch = val["q8"], epoch
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             if ckpt_path:
                 Path(ckpt_path).parent.mkdir(parents=True, exist_ok=True)
-                torch.save(model.state_dict(), ckpt_path)
-        else:
-            bad_epochs += 1
+                torch.save(best_state, ckpt_path)
         if verbose:
-            print(f"epoch {epoch:3d} | train loss {train_loss:.4f} | val loss {val['loss']:.4f} "
-                  f"| val Q8 {val['q8']:.4f} Q3 {val['q3']:.4f} | {time.time() - t0:.0f}s"
-                  + (" *" if improved else ""))
-        if bad_epochs >= patience:
-            if verbose:
-                print(f"Early stopping (no improvement for {patience} epochs)")
-            break
+            print(f"epoch {epoch:3d} | lr {scheduler.get_last_lr()[0]:.2e} | train loss {train_loss:.4f} "
+                  f"| val loss {val['loss']:.4f} | val Q8 {val['q8']:.4f} Q3 {val['q3']:.4f} "
+                  f"| {time.time() - t0:.0f}s" + (" *" if improved else ""))
 
-    if ckpt_path and Path(ckpt_path).exists():
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+    model.load_state_dict(best_state)  # restore the best epoch
+    train_time = time.time() - start
+    if verbose:
+        print(f"best epoch {best_epoch} | val Q8 {best:.4f} | total {train_time / 60:.1f} min")
+    if ckpt_path:
         json.dump(history, open(Path(ckpt_path).with_suffix(".json"), "w"), indent=2)
-    return {"history": history, "best_val_q8": best, "train_time_s": time.time() - start}
+    return {"history": history, "best_val_q8": best, "best_epoch": best_epoch, "train_time_s": train_time}
