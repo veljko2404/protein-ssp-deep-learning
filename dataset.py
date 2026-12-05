@@ -141,10 +141,10 @@ class LengthBucketBatchSampler(torch.utils.data.Sampler):
         return (len(self.lengths) + self.batch_size - 1) // self.batch_size
 
 
-def make_loader(dataset, batch_size, shuffle=False):
+def make_loader(dataset, batch_size, shuffle=False, seed=42):
     """DataLoader with length bucketing (crop length counts for training datasets)."""
     lengths = [len(p["y"]) for p in dataset.proteins]
     if dataset.max_len:
         lengths = [min(L, dataset.max_len) for L in lengths]
-    sampler = LengthBucketBatchSampler(lengths, batch_size, shuffle=shuffle)
+    sampler = LengthBucketBatchSampler(lengths, batch_size, shuffle=shuffle, seed=seed)
     return DataLoader(dataset, batch_sampler=sampler, collate_fn=collate)
